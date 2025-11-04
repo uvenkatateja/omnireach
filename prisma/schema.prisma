@@ -1,0 +1,370 @@
+// Unified Inbox Database Schema
+// Supports multi-channel messaging (SMS, WhatsApp, Email, Social)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+generator erd {
+  provider = "prisma-erd-generator"
+  output   = "./ERD.md"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ===== USER MANAGEMENT =====
+
+enum UserRole {
+  ADMIN
+  EDITOR
+  VIEWER
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String?
+  emailVerified Boolean  @default(false)
+  image         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Legacy fields for backward compatibility
+  password String? // Hashed password for credentials auth
+  googleId String?  @unique
+  avatar   String?
+  role     UserRole @default(EDITOR)
+
+  // Relations
+  ownedContacts     Contact[]          @relation("ContactOwner")
+  sentMessages      Message[]          @relation("MessageSender")
+  notes             Note[]
+  scheduledMessages ScheduledMessage[]
+  activityLogs      ActivityLog[]
+
+  @@index([email])
+}
+
+// ===== CONTACT MANAGEMENT =====
+
+model Contact {
+  id String @id @default(cuid())
+
+  // Contact Information
+  name          String?
+  email         String?
+  phone         String?
+  whatsapp      String?
+  twitterHandle String?
+  facebookId    String?
+
+  // Metadata
+  avatar       String?
+  tags         String[] // Array of tags like ["lead", "customer"]
+  customFields Json? // Flexible JSON for custom fields
+
+  // Status
+  status          ContactStatus @default(ACTIVE)
+  lastContactedAt DateTime?
+
+  // Owner (user who created this contact)
+  ownerId String
+  owner   User   @relation("ContactOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+
+  // Relations
+  messages          Message[]
+  notes             Note[]
+  scheduledMessages ScheduledMessage[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([email])
+  @@index([phone])
+  @@index([status])
+  @@index([ownerId])
+}
+
+enum ContactStatus {
+  ACTIVE
+  ARCHIVED
+  BLOCKED
+}
+
+// ===== MESSAGE MANAGEMENT =====
+
+enum MessageChannel {
+  SMS
+  WHATSAPP
+  EMAIL
+  TWITTER
+  FACEBOOK
+  VOICE
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  QUEUED
+}
+
+model Message {
+  id String @id @default(cuid())
+
+  // Message Content
+  body      String   @db.Text
+  subject   String? // For emails
+  mediaUrls String[] // For MMS, WhatsApp media, etc.
+
+  // Channel & Direction
+  channel   MessageChannel
+  direction MessageDirection
+  status    MessageStatus    @default(PENDING)
+
+  // Participants
+  fromNumber String? // Phone number or identifier
+  toNumber   String?
+
+  contactId String
+  contact   Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  senderId String?
+  sender   User?   @relation("MessageSender", fields: [senderId], references: [id], onDelete: SetNull)
+
+  // Threading (for grouping by contact/conversation)
+  threadId String? // Same threadId groups messages together
+
+  // External References
+  externalId   String? // Twilio SID, email message ID, etc.
+  errorCode    String?
+  errorMessage String?
+
+  // Metadata
+  metadata Json? // Flexible storage for channel-specific data
+
+  // Timestamps
+  sentAt      DateTime?
+  deliveredAt DateTime?
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([contactId])
+  @@index([channel])
+  @@index([status])
+  @@index([threadId])
+  @@index([createdAt])
+  @@index([externalId])
+}
+
+// ===== SCHEDULED MESSAGES =====
+
+model ScheduledMessage {
+  id String @id @default(cuid())
+
+  // Message Content
+  body      String   @db.Text
+  subject   String?
+  mediaUrls String[]
+
+  // Channel
+  channel MessageChannel
+
+  // Recipient
+  contactId String
+  contact   Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  // Scheduling
+  scheduledFor DateTime
+  status       ScheduledMessageStatus @default(PENDING)
+
+  // Template & Automation
+  templateName     String?
+  isRecurring      Boolean @default(false)
+  recurringPattern String? // Cron-like pattern
+
+  // Relations
+  createdById String
+  createdBy   User   @relation(fields: [createdById], references: [id], onDelete: Cascade)
+
+  // Result
+  messageId    String? // Reference to sent Message
+  errorMessage String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  sentAt    DateTime?
+
+  @@index([scheduledFor])
+  @@index([status])
+  @@index([contactId])
+}
+
+enum ScheduledMessageStatus {
+  PENDING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+// ===== INTERNAL NOTES & COLLABORATION =====
+
+model Note {
+  id String @id @default(cuid())
+
+  // Note Content
+  content          String  @db.Text
+  isPrivate        Boolean @default(false) // Role-restricted if true
+  encryptedContent String? @db.Text // Encrypted version for private notes
+
+  // Role-based access control for private notes
+  allowedRoles String[] @default(["ADMIN"]) // Roles that can view this private note
+
+  // Associated Contact
+  contactId String
+  contact   Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  // Author
+  authorId String
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  // Threading & Mentions
+  parentId String? // For threaded replies
+  parent   Note?    @relation("NoteThread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies  Note[]   @relation("NoteThread")
+  mentions String[] // Array of user IDs mentioned with @
+
+  // Edit tracking
+  lastEditedAt DateTime?
+  lastEditedBy String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([contactId])
+  @@index([authorId])
+  @@index([createdAt])
+  @@index([isPrivate])
+}
+
+// ===== ANALYTICS & TRACKING =====
+
+model Analytics {
+  id String @id @default(cuid())
+
+  // Time Period
+  date DateTime @db.Date
+
+  // Channel Metrics
+  channel MessageChannel
+
+  // Volume Metrics
+  messagesSent      Int @default(0)
+  messagesReceived  Int @default(0)
+  messagesDelivered Int @default(0)
+  messagesFailed    Int @default(0)
+
+  // Engagement Metrics
+  avgResponseTime Float? // In minutes
+  responseRate    Float? // Percentage
+
+  // Conversion Tracking
+  conversions Int @default(0)
+
+  // Metadata
+  metadata Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([date, channel])
+  @@index([date])
+  @@index([channel])
+}
+
+// ===== ACTIVITY LOGS =====
+
+enum ActivityType {
+  MESSAGE_SENT
+  MESSAGE_RECEIVED
+  CONTACT_CREATED
+  CONTACT_UPDATED
+  NOTE_ADDED
+  USER_LOGIN
+  SETTINGS_CHANGED
+}
+
+model ActivityLog {
+  id String @id @default(cuid())
+
+  type        ActivityType
+  description String
+  metadata    Json?
+
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  ipAddress String?
+  userAgent String?
+
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+// BetterAuth required models
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  expiresAt DateTime
+  token     String   @unique
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model Account {
+  id                   String    @id @default(cuid())
+  userId               String
+  accountId            String
+  providerId           String
+  accessToken          String?
+  refreshToken         String?
+  idToken              String?
+  expiresAt            DateTime?
+  accessTokenExpiresAt DateTime?
+  scope                String?
+  password             String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([identifier, value])
+}
